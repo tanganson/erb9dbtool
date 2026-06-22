@@ -5,6 +5,24 @@ import logging
 
 logger = logging.getLogger('pipeline')
 
+
+def _sql_type_for_series(series):
+    import pandas as pd
+    from django.db import connection
+    if pd.api.types.is_bool_dtype(series):
+        return 'BOOLEAN'
+    if pd.api.types.is_integer_dtype(series):
+        return 'BIGINT'
+    if pd.api.types.is_float_dtype(series):
+        return 'DOUBLE PRECISION' if connection.vendor == 'postgresql' else 'REAL'
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return 'TIMESTAMPTZ'
+    if series.dtype == object:
+        sample = series.dropna().head(10)
+        if len(sample) > 0 and sample.astype(str).str.match(r'^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}').all():
+            return 'TIMESTAMPTZ'
+    return 'TEXT'
+
 def _import_file_to_table(conn, file_path, table_name, replace):
     import pandas as pd
     from django.db import transaction
@@ -16,7 +34,6 @@ def _import_file_to_table(conn, file_path, table_name, replace):
 
     existing = conn.introspection.table_names()
     if table_name not in existing:
-        from dataflow.views import _sql_type_for_series
         col_defs, used = [], set()
         for col in df.columns:
             if col in used: continue
@@ -27,8 +44,10 @@ def _import_file_to_table(conn, file_path, table_name, replace):
             cur.execute(f'CREATE TABLE {conn.ops.quote_name(table_name)} ({", ".join(col_defs)})')
         _ok(f'Created table "{table_name}"')
 
+    with conn.cursor() as _cur:
+        pk_col = conn.introspection.get_primary_key_column(_cur, table_name)
     db_cols = {c.name for c in conn.introspection.get_table_description(conn.cursor(), table_name)}
-    insert_cols = [c for c in df.columns if c in db_cols]
+    insert_cols = [c for c in df.columns if c in db_cols and (replace or c != pk_col)]
     if not insert_cols:
         _err(f'No matching columns for "{table_name}" — skipped.')
         return
@@ -231,10 +250,12 @@ def run_wizard():
         from django.db import transaction
 
         EXTS = {'.csv', '.xlsx', '.xls', '.json'}
+        _SYS_PREFIXES = ('auth_', 'django_', 'dataflow_')
 
         if os.path.isdir(file_path):
             files = [(f, os.path.join(file_path, f)) for f in os.listdir(file_path)
-                if os.path.splitext(f)[1].lower() in EXTS]
+                if os.path.splitext(f)[1].lower() in EXTS
+                and not os.path.splitext(f)[0].startswith(_SYS_PREFIXES)]
             if not files:
                 _err('No CSV/Excel/JSON files found in folder.')
                 return
